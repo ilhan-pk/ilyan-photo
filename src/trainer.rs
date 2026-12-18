@@ -246,6 +246,10 @@ impl<'a> Reader<'a> {
 }
 
 pub fn load_checkpoint(path: &Path) -> io::Result<(EpsNet, usize)> {
+    // Auto-detect GGUF (.gguf) vs our native binary checkpoint format.
+    if crate::gguf::is_gguf(path) {
+        return crate::gguf::load_gguf(path);
+    }
     let data = fs::read(path)?;
     if data.len() < 16 || &data[0..8] != MAGIC {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad checkpoint magic"));

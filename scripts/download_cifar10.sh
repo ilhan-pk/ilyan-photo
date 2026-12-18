@@ -9,8 +9,8 @@ if [ -f data/cifar-10-batches-bin/data_batch_1.bin ]; then
   echo "CIFAR-10 already present in data/cifar-10-batches-bin/"
   exit 0
 fi
-echo "Downloading CIFAR-10 binary dataset (~170 MB)..."
-curl -L --fail -o data/cifar-10-binary.tar.gz \
+echo "Downloading CIFAR-10 binary dataset (~170 MB, resumes if partial)..."
+curl -L --fail -C - -o data/cifar-10-binary.tar.gz \
   "https://www.cs.toronto.edu/~kriz/cifar-10-binary.tar.gz"
 tar -xzf data/cifar-10-binary.tar.gz -C data
 echo "Done: data/cifar-10-batches-bin/ (50,000 real 32x32 images, 10 classes)"

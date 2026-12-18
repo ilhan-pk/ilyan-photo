@@ -1,5 +1,6 @@
 mod dataset;
 mod diffusion;
+mod gguf;
 mod image;
 mod nn;
 mod rng;
@@ -32,7 +33,8 @@ fn usage() {
          [--lr F] [--seed N] [--dataset N] [--data-dir DIR] [--out DIR]\n  \
          --data-dir: CIFAR-10 binary batches dir (real images, see scripts/download_cifar10.sh).\n  \
          Without it, the built-in procedural shape dataset is used.\n  \
-         ilyan-photo sample [--checkpoint PATH] [--out FILE.png] [--num N] [--seed N]\n\n\
+         ilyan-photo sample [--checkpoint PATH] [--out FILE.png] [--num N] [--seed N]\n  \
+         ilyan-photo export-gguf [--checkpoint PATH] [--out FILE.gguf]\n\n\
          With no arguments it trains (short default run) and writes samples.\n\
          Outputs: checkpoint.bin, metrics.csv, dataset.png, generated.png, generated.ppm"
     );
@@ -86,6 +88,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             println!("Saved checkpoint {ckpt:?}");
+            let gguf_path = out_dir.join("model.gguf");
+            if let Err(e) = gguf::save_gguf(&gguf_path, &net, cfg.timesteps) {
+                eprintln!("error: cannot save GGUF model: {e}");
+                return ExitCode::FAILURE;
+            }
+            println!("Saved GGUF model {gguf_path:?}");
             if let Err(e) = write_metrics(&out_dir.join("metrics.csv"), &history) {
                 eprintln!("error: cannot write metrics: {e}");
                 return ExitCode::FAILURE;
@@ -120,6 +128,26 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "export-gguf" => {
+            let ckpt = PathBuf::from(get_arg(&args, "--checkpoint").unwrap_or_else(|| "artifacts/checkpoint.bin".into()));
+            let out = PathBuf::from(get_arg(&args, "--out").unwrap_or_else(|| "artifacts/model.gguf".into()));
+            match load_checkpoint(&ckpt) {
+                Ok((net, timesteps)) => match gguf::save_gguf(&out, &net, timesteps) {
+                    Ok(()) => {
+                        println!("Wrote GGUF model {out:?} (architecture=ilyanphoto, F32, {timesteps} diffusion steps)");
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(e) => {
+                    eprintln!("error: cannot load {ckpt:?}: {e}");
                     ExitCode::FAILURE
                 }
             }

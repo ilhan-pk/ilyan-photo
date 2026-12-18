@@ -57,6 +57,28 @@ cargo run --release -- sample \
   --out artifacts/generated.png --num 16 --seed 1234
 ```
 
+## Model format: GGUF
+
+Training writes the model in **GGUF format** (`artifacts/model.gguf`,
+version 3, F32/unquantized tensors, architecture `ilyanphoto`) alongside
+the native `checkpoint.bin`. The sampler auto-detects `.gguf` files, so
+both work with `--checkpoint`:
+
+```bash
+# export an existing checkpoint to GGUF
+cargo run --release -- export-gguf \
+  --checkpoint artifacts/checkpoint.bin --out artifacts/model.gguf
+
+# sample directly from the GGUF model
+cargo run --release -- sample --checkpoint artifacts/model.gguf
+```
+
+The GGUF writer/reader (`src/gguf.rs`) is implemented from scratch — no
+`gguf`/`ggml` crates. The file is readable by standard GGUF tools
+(e.g. Python `gguf` library); because the architecture is custom (not an
+LLM), llama.cpp itself won't execute it. Quantized tensor types
+(Q8_0/Q4_0…) are not written yet — tensors are stored as F32.
+
 Outputs in `artifacts/`:
 
 | File | Contents |
@@ -65,6 +87,7 @@ Outputs in `artifacts/`:
 | `dataset.png` | grid of real training images (CIFAR-10 or procedural) |
 | `metrics.csv` | `step,loss` per logging interval |
 | `checkpoint.bin` | trained weights (tiny custom binary format) |
+| `model.gguf` | trained weights in GGUF format (v3, F32, arch `ilyanphoto`) |
 
 ## Training in GitHub Actions
 
@@ -86,6 +109,7 @@ src/
   nn.rs         Linear layers, manual back-prop, SiLU, Adam
   diffusion.rs  beta schedule, forward noising, reverse step, t-embedding
   dataset.rs    CIFAR-10 loader (32->16 downscale) + procedural fallback dataset
+  gguf.rs       GGUF v3 writer/reader (from scratch, F32 tensors)
   image.rs      PPM writer + PNG encoder (stored DEFLATE) from scratch
   rng.rs        SplitMix64/xorshift RNG + Box-Muller Gaussian
 ```
