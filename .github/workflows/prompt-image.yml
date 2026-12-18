@@ -1,0 +1,67 @@
+name: Generate image from prompt
+
+# Prompt -> image at modern (FLUX) quality level.
+# This uses the large pretrained FLUX model via the Pollinations API —
+# see scripts/generate_from_prompt.sh and the README for the honest
+# distinction from the tiny from-scratch Rust model in this repo.
+
+on:
+  workflow_dispatch:
+    inputs:
+      prompt:
+        description: "What image should be generated?"
+        required: true
+        default: "a red sports car at sunset, photorealistic, cinematic lighting"
+      seed:
+        description: "Random seed (same seed + prompt = same image)"
+        required: false
+        default: "42"
+      model:
+        description: "Model (flux = best quality, turbo = faster)"
+        required: true
+        type: choice
+        default: flux
+        options:
+          - flux
+          - turbo
+
+permissions:
+  contents: read
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate image from prompt
+        env:
+          PROMPT_SEED: ${{ inputs.seed || '42' }}
+          PROMPT_MODEL: ${{ inputs.model || 'flux' }}
+        run: |
+          bash scripts/generate_from_prompt.sh "${{ inputs.prompt }}" artifacts/prompt-generated.jpg
+          ls -lh artifacts/prompt-generated.jpg
+
+      - name: Summary
+        env:
+          PROMPT_SEED: ${{ inputs.seed || '42' }}
+          PROMPT_MODEL: ${{ inputs.model || 'flux' }}
+        run: |
+          {
+            echo "### Prompt -> image"
+            echo ""
+            echo "**Prompt:** ${{ inputs.prompt }}"
+            echo ""
+            echo "**Model:** ${{ inputs.model || 'flux' }} &nbsp; **Seed:** ${{ inputs.seed || '42' }}"
+            echo ""
+            echo "Download the image from the workflow artifact [\`prompt-image-${{ github.run_number }}\`](#artifacts)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload generated image
+        uses: actions/upload-artifact@v4
+        with:
+          name: prompt-image-${{ github.run_number }}
+          path: artifacts/prompt-generated.jpg
+          if-no-files-found: error
