@@ -1,6 +1,6 @@
 //! Training loop + DDPM sampling + checkpoint save/load.
 
-use crate::dataset::{flip_horizontal, generate_dataset, load_cifar10};
+use crate::dataset::{flip_horizontal, generate_dataset_labeled, load_cifar10};
 use crate::diffusion::{timestep_embedding, Diffusion};
 use crate::image::DIM;
 use crate::nn::EpsNet;
@@ -10,6 +10,45 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const EMB_DIM: usize = 16;
+/// CIFAR-10 classes (0..9). The model is conditioned on the class via a
+/// one-hot vector appended to the input — that class is what a text
+/// prompt selects (see class_from_prompt).
+pub const NUM_CLASSES: usize = 10;
+pub const CLASS_NAMES: [&str; NUM_CLASSES] = [
+    "airplane", "automobile", "bird", "cat", "deer", "dog", "frog", "horse", "ship", "truck",
+];
+/// Network input size: image (768) + timestep embedding (16) + class one-hot (10).
+pub const INPUT_DIM: usize = DIM + EMB_DIM + NUM_CLASSES;
+
+/// Find the CIFAR-10 class mentioned in a free-text prompt, e.g.
+/// "a cute cat on grass" -> 3 ("cat"). Word matching with synonyms;
+/// defaults to cat (3) when no known class word is present.
+pub fn class_from_prompt(prompt: &str) -> (u8, &'static str) {
+    let words: Vec<String> = prompt
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    let has = |list: &[&str]| words.iter().any(|w| list.contains(&w.as_str()));
+    let found: Option<u8> = [
+        (0u8, &["airplane", "plane", "jet", "aircraft"][..]),
+        (1, &["automobile", "car", "taxi", "vehicle"][..]),
+        (2, &["bird", "parrot", "eagle", "duck", "owl"][..]),
+        (3, &["cat", "kitten"][..]),
+        (4, &["deer", "stag", "reindeer"][..]),
+        (5, &["dog", "puppy", "pup"][..]),
+        (6, &["frog", "toad"][..]),
+        (7, &["horse", "pony", "mare"][..]),
+        (8, &["ship", "boat", "vessel"][..]),
+        (9, &["truck", "lorry", "pickup"][..]),
+    ]
+    .iter()
+    .find(|(_, synonyms)| has(synonyms))
+    .map(|(label, _)| *label);
+    let label = found.unwrap_or(3); // default: cat
+    (label, CLASS_NAMES[label as usize])
+}
 
 #[derive(Debug, Clone)]
 pub struct TrainConfig {
@@ -43,16 +82,19 @@ impl Default for TrainConfig {
     }
 }
 
-fn build_input(x: &[f32], t: usize) -> Vec<f32> {
-    let mut v = Vec::with_capacity(DIM + EMB_DIM);
+fn build_input(x: &[f32], t: usize, label: u8) -> Vec<f32> {
+    let mut v = Vec::with_capacity(INPUT_DIM);
     v.extend_from_slice(x);
     v.extend_from_slice(&timestep_embedding(t, EMB_DIM));
+    for c in 0..NUM_CLASSES {
+        v.push(if c as u8 == label { 1.0 } else { 0.0 });
+    }
     v
 }
 
 /// Returns (net, diffusion, loss_history, preview_images_from_training_data).
 pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Vec<f32>>) {
-    let data: Vec<f32> = match &cfg.data_dir {
+    let (data, labels): (Vec<f32>, Vec<u8>) = match &cfg.data_dir {
         Some(dir) => {
             println!("Loading CIFAR-10 dataset from {} ...", dir.display());
             match load_cifar10(dir, cfg.dataset_size, cfg.seed) {
@@ -70,7 +112,7 @@ pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Ve
                 crate::image::W,
                 cfg.seed
             );
-            generate_dataset(cfg.dataset_size, cfg.seed)
+            generate_dataset_labeled(cfg.dataset_size, cfg.seed)
         }
     };
     let dataset_n = data.len() / DIM;
@@ -79,10 +121,10 @@ pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Ve
         .collect();
     let diffusion = Diffusion::new(cfg.timesteps);
     let mut rng = Rng::new(cfg.seed);
-    let mut net = EpsNet::new(DIM + EMB_DIM, cfg.hidden, DIM, &mut rng);
+    let mut net = EpsNet::new(INPUT_DIM, cfg.hidden, DIM, &mut rng);
     println!(
-        "Model: input={} hidden={} output={} params={} diffusion_steps={}",
-        DIM + EMB_DIM,
+        "Model (class-conditional): input={} hidden={} output={} params={} diffusion_steps={}",
+        INPUT_DIM,
         cfg.hidden,
         DIM,
         net.num_params(),
@@ -95,7 +137,7 @@ pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Ve
 
     for step in 1..=cfg.steps {
         // Assemble a batch of (x_t, t, eps).
-        let mut input = Vec::with_capacity(cfg.batch * (DIM + EMB_DIM));
+        let mut input = Vec::with_capacity(cfg.batch * INPUT_DIM);
         let mut target = Vec::with_capacity(cfg.batch * DIM);
         for _ in 0..cfg.batch {
             let idx = rng.range_usize(dataset_n);
@@ -111,7 +153,7 @@ pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Ve
             let t = rng.range_usize(cfg.timesteps);
             let eps: Vec<f32> = (0..DIM).map(|_| rng.gaussian()).collect();
             let xt = diffusion.add_noise(x0, &eps, t);
-            input.extend(build_input(&xt, t));
+            input.extend(build_input(&xt, t, labels[idx]));
             // Train the net to predict the clean image x0 (instead of eps).
             // For a small MLP trained for a few thousand steps this learns
             // far better: the x0 target is predictable at low/moderate noise
@@ -133,7 +175,11 @@ pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Ve
 
         net.zero_grad();
         let _ = net.backward(&dy, cfg.batch);
-        net.adam_step(cfg.lr);
+        // Cosine LR decay: full LR at the start, 5% of it at the end
+        // (settles into a better minimum than a constant LR).
+        let progress = step as f32 / cfg.steps.max(1) as f32;
+        let lr_now = cfg.lr * (0.05 + 0.95 * 0.5 * (1.0 + (std::f32::consts::PI * progress).cos()));
+        net.adam_step(lr_now);
 
         running += loss;
         running_n += 1;
@@ -145,20 +191,25 @@ pub fn train(cfg: &TrainConfig) -> (EpsNet, Diffusion, Vec<(usize, f32)>, Vec<Ve
             running_n = 0;
         }
     }
+    // Checkpoint/sample with EMA weights (cleaner samples than raw weights).
+    // Only meaningful after a substantial number of steps; for very short
+    // runs the EMA is still close to the raw weights' average trajectory.
+    net.apply_ema();
     (net, diffusion, history, preview)
 }
 
 /// Reverse-diffusion sampling: start from Gaussian noise, run all
-/// timesteps backwards, return `n` images in [-1, 1].
-pub fn sample(net: &mut EpsNet, diffusion: &Diffusion, n: usize, seed: u64) -> Vec<Vec<f32>> {
+/// timesteps backwards, return one image per label in `labels` ([-1, 1]).
+pub fn sample(net: &mut EpsNet, diffusion: &Diffusion, labels: &[u8], seed: u64) -> Vec<Vec<f32>> {
+    let n = labels.len();
     let mut rng = Rng::new(seed);
     let mut x: Vec<f32> = (0..n * DIM).map(|_| rng.gaussian()).collect();
 
     for t in (0..diffusion.timesteps).rev() {
-        let mut input = Vec::with_capacity(n * (DIM + EMB_DIM));
+        let mut input = Vec::with_capacity(n * INPUT_DIM);
         for b in 0..n {
             let xb = &x[b * DIM..(b + 1) * DIM];
-            input.extend(build_input(xb, t));
+            input.extend(build_input(xb, t, labels[b]));
         }
         let x0_pred = net.forward(&input, n);
         // Convert predicted x0 to the implied noise:
@@ -258,10 +309,21 @@ pub fn load_checkpoint(path: &Path) -> io::Result<(EpsNet, usize)> {
     let hidden = r.u32()? as usize;
     let timesteps = r.u32()? as usize;
     let mut rng = Rng::new(0);
-    let mut net = EpsNet::new(DIM + EMB_DIM, hidden, DIM, &mut rng);
+    let mut net = EpsNet::new(INPUT_DIM, hidden, DIM, &mut rng);
+    fn expect_len(got: usize, want: usize) -> io::Result<()> {
+        if got != want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("checkpoint dimension mismatch: got {got}, expected {want} — retrain with the current code"),
+            ));
+        }
+        Ok(())
+    }
     for lin in [&mut net.l1, &mut net.l2, &mut net.l3] {
         lin.w = r.f32s()?;
         lin.b = r.f32s()?;
+        expect_len(lin.w.len(), lin.in_dim * lin.out_dim)?;
+        expect_len(lin.b.len(), lin.out_dim)?;
     }
     Ok((net, timesteps))
 }
@@ -280,9 +342,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn prompt_class_parsing() {
+        assert_eq!(class_from_prompt("a cute cat on grass"), (3, "cat"));
+        assert_eq!(class_from_prompt("red sports CAR at sunset"), (1, "automobile"));
+        assert_eq!(class_from_prompt("a puppy in a park"), (5, "dog"));
+        assert_eq!(class_from_prompt("sailing boat on sea"), (8, "ship"));
+        assert_eq!(class_from_prompt("something unknown"), (3, "cat")); // default
+    }
+
+    #[test]
     fn checkpoint_roundtrip() {
         let mut rng = Rng::new(5);
-        let net = EpsNet::new(DIM + EMB_DIM, 32, DIM, &mut rng);
+        let net = EpsNet::new(INPUT_DIM, 32, DIM, &mut rng);
         let p = std::env::temp_dir().join("ilyan_photo_ckpt.bin");
         save_checkpoint(&p, &net, 100).unwrap();
         let (loaded, ts) = load_checkpoint(&p).unwrap();

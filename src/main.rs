@@ -34,17 +34,21 @@ fn usage() {
          --data-dir: CIFAR-10 binary batches dir (real images, see scripts/download_cifar10.sh).\n  \
          Without it, the built-in procedural shape dataset is used.\n  \
          ilyan-photo sample [--checkpoint PATH] [--out FILE.png] [--num N] [--seed N]\n  \
+         ilyan-photo prompt \"a cat sitting on grass\" [--checkpoint PATH] [--out FILE.png] [--num N] [--seed N]\n  \
+         (prompt: your own model generates the CIFAR-10 class named in the text:\n  \
+          airplane, car, bird, cat, deer, dog, frog, horse, ship, truck)\n  \
          ilyan-photo export-gguf [--checkpoint PATH] [--out FILE.gguf]\n\n\
          With no arguments it trains (short default run) and writes samples.\n\
          Outputs: checkpoint.bin, metrics.csv, dataset.png, generated.png, generated.ppm"
     );
 }
 
-fn do_sample(checkpoint: &Path, out_png: &Path, num: usize, seed: u64) -> Result<(), Box<dyn std::error::Error>> {
+fn do_sample(checkpoint: &Path, out_png: &Path, labels: &[u8], seed: u64) -> Result<(), Box<dyn std::error::Error>> {
+    let num = labels.len();
     let (mut net, timesteps) = load_checkpoint(checkpoint)?;
     let diffusion = Diffusion::new(timesteps);
-    println!("Sampling {num} images from {checkpoint:?} ({timesteps} diffusion steps)...");
-    let images = sample(&mut net, &diffusion, num, seed);
+    println!("Sampling {num} image(s) from {checkpoint:?} ({timesteps} diffusion steps)...");
+    let images = sample(&mut net, &diffusion, labels, seed);
     let cols = (num as f64).sqrt().ceil() as usize;
     let (rgb, w, h) = image::make_grid(&images, cols.max(1), 8, 4);
     image::write_png(out_png, &rgb, w, h)?;
@@ -61,8 +65,8 @@ fn main() -> ExitCode {
         "train" | "train-sample" | "" => {
             let defaults = TrainConfig::default();
             let data_dir = get_arg(&args, "--data-dir").map(PathBuf::from);
-            // With CIFAR-10, default to using up to 16384 real images.
-            let default_n = if data_dir.is_some() { 16384 } else { defaults.dataset_size };
+            // With CIFAR-10, default to using up to 32768 real images.
+            let default_n = if data_dir.is_some() { 32768 } else { defaults.dataset_size };
             let cfg = TrainConfig {
                 steps: if cmd.is_empty() { 1200 } else { parse_usize(&args, "--steps", defaults.steps) },
                 batch: parse_usize(&args, "--batch", defaults.batch),
@@ -108,9 +112,10 @@ fn main() -> ExitCode {
             }
             println!("Wrote {dataset_png:?}");
 
-            // Generated images.
+            // Generated images: a mix of all classes (0..9, then repeats).
             let gen_png = out_dir.join("generated.png");
-            if let Err(e) = do_sample(&ckpt, &gen_png, 16, cfg.seed.wrapping_add(999)) {
+            let mixed: Vec<u8> = (0..16).map(|i| (i % trainer::NUM_CLASSES) as u8).collect();
+            if let Err(e) = do_sample(&ckpt, &gen_png, &mixed, cfg.seed.wrapping_add(999)) {
                 eprintln!("error: sampling failed: {e}");
                 return ExitCode::FAILURE;
             }
@@ -124,7 +129,34 @@ fn main() -> ExitCode {
             let out = PathBuf::from(get_arg(&args, "--out").unwrap_or_else(|| "artifacts/generated.png".into()));
             let num = parse_usize(&args, "--num", 16);
             let seed = parse_u64(&args, "--seed", 1234);
-            match do_sample(&ckpt, &out, num, seed) {
+            let mixed: Vec<u8> = (0..num).map(|i| (i % trainer::NUM_CLASSES) as u8).collect();
+            match do_sample(&ckpt, &out, &mixed, seed) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "prompt" => {
+            // Our OWN model responding to text: the class word in the
+            // prompt selects the CIFAR-10 class conditioning.
+            let prompt_text = get_arg(&args, "--prompt")
+                .or_else(|| args.get(2).cloned())
+                .unwrap_or_default();
+            if prompt_text.is_empty() || prompt_text.starts_with("--") {
+                eprintln!("error: usage: ilyan-photo prompt \"a cat sitting on grass\" [--checkpoint PATH] [--out FILE.png] [--num N] [--seed N]\n");
+                usage();
+                return ExitCode::FAILURE;
+            }
+            let (label, class_name) = trainer::class_from_prompt(&prompt_text);
+            println!("Prompt: \"{prompt_text}\" -> class {label} ({class_name}) [your own Rust model]");
+            let ckpt = PathBuf::from(get_arg(&args, "--checkpoint").unwrap_or_else(|| "artifacts/model.gguf".into()));
+            let out = PathBuf::from(get_arg(&args, "--out").unwrap_or_else(|| "artifacts/prompt-generated.png".into()));
+            let num = parse_usize(&args, "--num", 16);
+            let seed = parse_u64(&args, "--seed", 42);
+            let labels: Vec<u8> = vec![label; num];
+            match do_sample(&ckpt, &out, &labels, seed) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: {e}");

@@ -8,7 +8,7 @@ on:
       steps:
         description: "Training steps"
         required: true
-        default: "12000"
+        default: "20000"
       seed:
         description: "Random seed"
         required: true
@@ -20,7 +20,7 @@ permissions:
 jobs:
   train:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -47,7 +47,7 @@ jobs:
 
       - name: Train model on CIFAR-10 and generate images
         run: |
-          STEPS="${{ inputs.steps || '12000' }}"
+          STEPS="${{ inputs.steps || '20000' }}"
           SEED="${{ inputs.seed || '42' }}"
           cargo run --release -- train \
             --steps "$STEPS" \
@@ -56,7 +56,7 @@ jobs:
             --timesteps 1000 \
             --lr 0.002 \
             --seed "$SEED" \
-            --dataset 16384 \
+            --dataset 32768 \
             --data-dir data/cifar-10-batches-bin \
             --out artifacts
 

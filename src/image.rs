@@ -5,8 +5,8 @@
 use std::fs;
 use std::path::Path;
 
-pub const W: usize = 16;
-pub const H: usize = 16;
+pub const W: usize = 32;
+pub const H: usize = 32;
 pub const CHANNELS: usize = 3;
 pub const DIM: usize = W * H * CHANNELS;
 
@@ -18,7 +18,7 @@ pub fn to_rgb_bytes(img: &[f32]) -> Vec<u8> {
 }
 
 /// Build a grid of `n` images (each W x H), `cols` tiles wide, each tile
-/// scaled by nearest-neighbour `scale`, with `pad` pixels between tiles.
+/// scaled by bilinear interpolation with factor `scale`, with `pad` pixels between tiles.
 /// Returns (rgb_bytes, width, height).
 pub fn make_grid(images: &[Vec<f32>], cols: usize, scale: usize, pad: usize) -> (Vec<u8>, usize, usize) {
     let n = images.len();
@@ -32,18 +32,28 @@ pub fn make_grid(images: &[Vec<f32>], cols: usize, scale: usize, pad: usize) -> 
         let rgb = to_rgb_bytes(img);
         let gx = pad + (idx % cols) * (tw + pad);
         let gy = pad + (idx / cols) * (th + pad);
-        for y in 0..H {
-            for x in 0..W {
-                let p = (y * W + x) * 3;
-                for sy in 0..scale {
-                    for sx in 0..scale {
-                        let ox = gx + x * scale + sx;
-                        let oy = gy + y * scale + sy;
-                        let o = (oy * width + ox) * 3;
-                        out[o] = rgb[p];
-                        out[o + 1] = rgb[p + 1];
-                        out[o + 2] = rgb[p + 2];
-                    }
+        // Bilinear upscale (smooth) instead of blocky nearest-neighbour.
+        for sy in 0..th {
+            for sx in 0..tw {
+                let fx = ((sx as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (W - 1) as f32);
+                let fy = ((sy as f32 + 0.5) / scale as f32 - 0.5).clamp(0.0, (H - 1) as f32);
+                let x0 = fx.floor() as usize;
+                let y0 = fy.floor() as usize;
+                let x1 = (x0 + 1).min(W - 1);
+                let y1 = (y0 + 1).min(H - 1);
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let ox = gx + sx;
+                let oy = gy + sy;
+                let o = (oy * width + ox) * 3;
+                for c in 0..3 {
+                    let v00 = rgb[(y0 * W + x0) * 3 + c] as f32;
+                    let v10 = rgb[(y0 * W + x1) * 3 + c] as f32;
+                    let v01 = rgb[(y1 * W + x0) * 3 + c] as f32;
+                    let v11 = rgb[(y1 * W + x1) * 3 + c] as f32;
+                    let v = (v00 * (1.0 - tx) + v10 * tx) * (1.0 - ty)
+                        + (v01 * (1.0 - tx) + v11 * tx) * ty;
+                    out[o + c] = v.round() as u8;
                 }
             }
         }

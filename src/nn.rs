@@ -29,15 +29,22 @@ pub struct Linear {
     vb: Vec<f32>,
     adam_t: u32,
     input_cache: Vec<f32>,
+    // Exponential moving average of the weights (used for sampling/checkpoints:
+    // EMA weights consistently give cleaner diffusion samples than raw weights).
+    ema_w: Vec<f32>,
+    ema_b: Vec<f32>,
 }
 
 impl Linear {
     pub fn new(in_dim: usize, out_dim: usize, rng: &mut Rng) -> Self {
         let scale = (2.0 / in_dim as f32).sqrt(); // He-style init
         let w: Vec<f32> = (0..in_dim * out_dim).map(|_| rng.gaussian() * scale).collect();
+        let ema_w = w.clone();
         Self {
             in_dim,
             out_dim,
+            ema_w,
+            ema_b: vec![0.0; out_dim],
             b: vec![0.0; out_dim],
             gw: vec![0.0; in_dim * out_dim],
             gb: vec![0.0; out_dim],
@@ -116,6 +123,20 @@ impl Linear {
             let g = self.gb[i];
             upd(&mut self.b[i], g, &mut self.mb[i], &mut self.vb[i]);
         }
+        // EMA shadow update (decay 0.999).
+        const DECAY: f32 = 0.999;
+        for i in 0..self.w.len() {
+            self.ema_w[i] = DECAY * self.ema_w[i] + (1.0 - DECAY) * self.w[i];
+        }
+        for i in 0..self.b.len() {
+            self.ema_b[i] = DECAY * self.ema_b[i] + (1.0 - DECAY) * self.b[i];
+        }
+    }
+
+    /// Copy EMA weights into the live weights (call once after training).
+    pub fn apply_ema(&mut self) {
+        self.w.clone_from(&self.ema_w);
+        self.b.clone_from(&self.ema_b);
     }
 
     pub fn num_params(&self) -> usize {
@@ -158,6 +179,14 @@ impl EpsNet {
         self.l1.adam_step(lr);
         self.l2.adam_step(lr);
         self.l3.adam_step(lr);
+    }
+
+    /// Replace weights with their EMA averages (call once after training,
+    /// before saving/sampling — this is what gets checkpointed).
+    pub fn apply_ema(&mut self) {
+        self.l1.apply_ema();
+        self.l2.apply_ema();
+        self.l3.apply_ema();
     }
 
     /// x: [batch][in] -> [batch][out]; caches activations for backward.

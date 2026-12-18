@@ -16,7 +16,7 @@
 
 use crate::nn::EpsNet;
 use crate::rng::Rng;
-use crate::trainer::EMB_DIM;
+use crate::trainer::INPUT_DIM;
 use crate::image::DIM;
 use std::collections::HashMap;
 use std::fs;
@@ -60,7 +60,7 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 /// Number of metadata pairs written below; keep in sync in save_gguf.
-const KV_COUNT: u64 = 6;
+const KV_COUNT: u64 = 7;
 const TENSOR_COUNT: u64 = 6; // l1.weight, l1.bias, l2.weight, l2.bias, l3.weight, l3.bias
 
 /// Write `net` to `path` in GGUF format.
@@ -86,7 +86,8 @@ pub fn save_gguf(path: &Path, net: &EpsNet, timesteps: usize) -> io::Result<()> 
         + kv_u32_size("general.file_type")
         + kv_u32_size("general.alignment")
         + kv_u32_size("ilyanphoto.hidden_size")
-        + kv_u32_size("ilyanphoto.timesteps");
+        + kv_u32_size("ilyanphoto.timesteps")
+        + kv_u32_size("ilyanphoto.num_classes");
     let info_size: u64 = tensors
         .iter()
         .map(|t| meta_size(t.name) + 4 + 8 * t.dims_ggml.len() as u64 + 4 + 8)
@@ -114,6 +115,7 @@ pub fn save_gguf(path: &Path, net: &EpsNet, timesteps: usize) -> io::Result<()> 
     kv_u32(&mut out, "general.alignment", ALIGNMENT as u32);
     kv_u32(&mut out, "ilyanphoto.hidden_size", net.l1.out_dim as u32);
     kv_u32(&mut out, "ilyanphoto.timesteps", timesteps as u32);
+    kv_u32(&mut out, "ilyanphoto.num_classes", crate::trainer::NUM_CLASSES as u32);
 
     // --- tensor infos ---
     for (t, off) in tensors.iter().zip(&offsets) {
@@ -233,7 +235,7 @@ pub fn load_gguf(path: &Path) -> io::Result<(EpsNet, usize)> {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "GGUF: missing ilyanphoto.hidden_size"));
     }
     let mut rng = Rng::new(0);
-    let mut net = EpsNet::new(DIM + EMB_DIM, hidden, DIM, &mut rng);
+    let mut net = EpsNet::new(INPUT_DIM, hidden, DIM, &mut rng);
     for info in &infos {
         if info.ty != TYPE_F32 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("GGUF: tensor {} type {} unsupported (only F32)", info.name, info.ty)));
@@ -243,6 +245,18 @@ pub fn load_gguf(path: &Path) -> io::Result<(EpsNet, usize)> {
         let bytes = data.get(start..start + n * 4)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "GGUF tensor data truncated"))?;
         let vals: Vec<f32> = bytes.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap())).collect();
+        let expected = match info.name.as_str() {
+            "l1.weight" => net.l1.w.len(),
+            "l1.bias" => net.l1.b.len(),
+            "l2.weight" => net.l2.w.len(),
+            "l2.bias" => net.l2.b.len(),
+            "l3.weight" => net.l3.w.len(),
+            "l3.bias" => net.l3.b.len(),
+            _ => usize::MAX, // reported as unknown tensor below
+        };
+        if vals.len() != expected {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("GGUF: tensor {} has {} values, expected {expected} — retrain with the current code", info.name, vals.len())));
+        }
         match info.name.as_str() {
             "l1.weight" => net.l1.w = vals,
             "l1.bias" => net.l1.b = vals,
@@ -268,7 +282,7 @@ mod tests {
     #[test]
     fn gguf_roundtrip() {
         let mut rng = Rng::new(9);
-        let net = EpsNet::new(DIM + EMB_DIM, 32, DIM, &mut rng);
+        let net = EpsNet::new(INPUT_DIM, 32, DIM, &mut rng);
         let p = std::env::temp_dir().join("ilyan_photo_test.gguf");
         save_gguf(&p, &net, 1000).unwrap();
         let bytes = fs::read(&p).unwrap();
