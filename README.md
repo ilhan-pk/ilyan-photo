@@ -1,0 +1,96 @@
+# ilyan-photo
+
+A tiny **image generation model written from scratch in pure Rust** — no ML
+crates. Everything (RNG, neural network, back-prop, Adam optimiser,
+diffusion maths, CIFAR-10 loader, PNG encoder) is implemented by hand in
+this repo. It trains on **CIFAR-10**, a real online dataset of 50,000 photos.
+
+## What it is
+
+- **Model:** a Denoising Diffusion Probabilistic Model (DDPM) with an MLP
+  denoising network `θ(x_t, t)` that predicts the clean image `x₀`.
+  - Input: a noisy 16×16 RGB image (768 values) + a 16-dim sinusoidal
+    timestep embedding = 784
+  - Hidden layers: 256 → 256 in the CI training run (SiLU activations;
+    `--hidden` configurable, default 128)
+  - Output: predicted clean image `x₀` (768 values), trained with MSE loss;
+    sampling converts `x₀` predictions back to implied noise
+  - ~460k parameters at hidden=256, ~216k at hidden=128
+- **Training data (online):** CIFAR-10 binary batches — 50,000 real 32×32
+  colour photos in 10 classes (airplane, automobile, bird, cat, deer, dog,
+  frog, horse, ship, truck), downloaded from the University of Toronto.
+  Images are downscaled 32×32 → 16×16 by 2×2 averaging, with random
+  horizontal-flip augmentation. Download with:
+  ```bash
+  bash scripts/download_cifar10.sh   # ~170 MB -> data/cifar-10-batches-bin/
+  ```
+- **Fallback data:** without `--data-dir`, a built-in procedural dataset
+  (bright shapes on a dark gradient, generated in code) is used, so the
+  binary still runs with no downloads at all (handy for a quick smoke test).
+- **Diffusion:** 1000 timesteps, linear β schedule from 1e-4 to 0.02.
+  Sampling runs the reverse process from pure Gaussian noise.
+
+This is an educational, from-scratch model. At 16×16 with a plain MLP it
+produces soft, blurry colour blobs that follow the CIFAR-10 distribution —
+it is not a replacement for large diffusion models like Stable Diffusion.
+
+## Run it locally
+
+```bash
+cargo test --release          # unit tests (RNG, back-prop, PNG, checkpoint...)
+
+bash scripts/download_cifar10.sh
+
+# train on CIFAR-10 (this is what GitHub Actions runs)
+cargo run --release -- train \
+  --steps 12000 --batch 32 --hidden 256 --timesteps 1000 \
+  --lr 0.002 --seed 42 --dataset 16384 \
+  --data-dir data/cifar-10-batches-bin \
+  --out artifacts
+
+# quick smoke test on the built-in procedural dataset (no download needed)
+cargo run --release -- train --steps 1200 --out artifacts
+
+# generate more images from a saved checkpoint
+cargo run --release -- sample \
+  --checkpoint artifacts/checkpoint.bin \
+  --out artifacts/generated.png --num 16 --seed 1234
+```
+
+Outputs in `artifacts/`:
+
+| File | Contents |
+|---|---|
+| `generated.png` / `.ppm` | grid of generated images |
+| `dataset.png` | grid of real training images (CIFAR-10 or procedural) |
+| `metrics.csv` | `step,loss` per logging interval |
+| `checkpoint.bin` | trained weights (tiny custom binary format) |
+
+## Training in GitHub Actions
+
+`.github/workflows/train.yml` runs on every push to `main` and can be
+started manually (**Actions → Train ilyan-photo → Run workflow**) with a
+custom step count / seed. It downloads and caches CIFAR-10, runs the test
+suite, trains the model, prints the loss curve tail, and uploads
+`generated.png`, `dataset.png`, `metrics.csv` and `checkpoint.bin` as a
+workflow artifact you can download.
+
+## Project layout
+
+```
+scripts/
+  download_cifar10.sh   download + extract CIFAR-10 (~170 MB)
+src/
+  main.rs       CLI: train / sample
+  trainer.rs    training loop, DDPM sampling, checkpoint save/load
+  nn.rs         Linear layers, manual back-prop, SiLU, Adam
+  diffusion.rs  beta schedule, forward noising, reverse step, t-embedding
+  dataset.rs    CIFAR-10 loader (32->16 downscale) + procedural fallback dataset
+  image.rs      PPM writer + PNG encoder (stored DEFLATE) from scratch
+  rng.rs        SplitMix64/xorshift RNG + Box-Muller Gaussian
+```
+
+## License
+
+MIT. CIFAR-10 dataset is from the University of Toronto
+(https://www.cs.toronto.edu/~kriz/cifar.html) for research use.

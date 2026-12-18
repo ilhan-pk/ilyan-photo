@@ -1,0 +1,80 @@
+name: Train ilyan-photo
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: "Training steps"
+        required: true
+        default: "12000"
+      seed:
+        description: "Random seed"
+        required: true
+        default: "42"
+
+permissions:
+  contents: read
+
+jobs:
+  train:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache CIFAR-10 dataset
+        id: cifar-cache
+        uses: actions/cache@v4
+        with:
+          path: data/cifar-10-batches-bin
+          key: cifar10-binary-v1
+
+      - name: Download CIFAR-10 dataset (online, 50k real images)
+        if: steps.cifar-cache.outputs.cache-hit != 'true'
+        run: bash scripts/download_cifar10.sh
+
+      - name: Run tests
+        run: cargo test --release
+
+      - name: Train model on CIFAR-10 and generate images
+        run: |
+          STEPS="${{ inputs.steps || '12000' }}"
+          SEED="${{ inputs.seed || '42' }}"
+          cargo run --release -- train \
+            --steps "$STEPS" \
+            --batch 32 \
+            --hidden 256 \
+            --timesteps 1000 \
+            --lr 0.002 \
+            --seed "$SEED" \
+            --dataset 16384 \
+            --data-dir data/cifar-10-batches-bin \
+            --out artifacts
+
+      - name: Show training results
+        run: |
+          ls -lh artifacts/
+          echo "--- loss (first / last) ---"
+          head -n 3 artifacts/metrics.csv
+          tail -n 3 artifacts/metrics.csv
+
+      - name: Upload generated images + checkpoint
+        uses: actions/upload-artifact@v4
+        with:
+          name: ilyan-photo-generated-${{ github.run_number }}
+          path: |
+            artifacts/generated.png
+            artifacts/generated.ppm
+            artifacts/dataset.png
+            artifacts/metrics.csv
+            artifacts/checkpoint.bin
+          if-no-files-found: error
